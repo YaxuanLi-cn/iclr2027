@@ -1,0 +1,38 @@
+# ============ 数据集 (太大, 不上传) ============
+pairUAV/train/
+pairUAV/test/
+pairUAV/tours/
+pairUAV/__MACOSX/
+
+# ============ 匹配中间数据 ============
+step1/matches_data/
+
+# ============ 模型权重 / checkpoints ============
+models/
+step1/checkpoints/
+step1/checkpoints_old/
+*.pth
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+*.msgpack
+*.h5
+*.onnx
+*.pkl
+
+# ============ 大结果文件 / 日志 ============
+step1/step1_seen_epoch*.json
+step1/test_gt.txt
+step1/test_predict_output.txt
+*.log
+
+# ============ python 缓存 ============
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# ============ 系统文件 ============
+.DS_Store
+__MACOSX/
