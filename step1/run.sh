@@ -1,10 +1,20 @@
 #!/bin/bash
 
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 SEED=32
 BATCH_SIZE=256
-# Vision Transformer backbone (local dir or HuggingFace id).
-# e.g. huggingface-cli download google/vit-base-patch16-224-in21k --local-dir ../models/vit_base
-MODEL_PATH='google/vit-base-patch16-224-in21k'
+# Backbone (local dir or HuggingFace id). Supports ViT, DINOv2 and DINOv3.
+# DINOv3 ViT-L/16 pretrained on satellite/aerial imagery (SAT-493M), domain-matched
+# to the aerial tours frames. Requires transformers>=4.56 and HF license access.
+MODEL_PATH='../models/dinov3_vitl_sat'
+
+# AdamW optimization
+LR=1e-4              # backbone (pretrained transformer body) peak lr
+LR_REGRESSOR=1e-3    # new 5-ch patch-embed channels + MLP regression head
+WD=0.05              # AdamW weight decay
+HEAD_HIDDEN=512      # MLP regression head hidden width
+DROPOUT=0.1          # MLP regression head dropout
 
 # Coarse-estimation hyperparameters (tuned for ~2M pairs, single RTX 5090)
 CONF_THRESH=0.3      # SuperGlue confidence threshold tau
@@ -14,8 +24,8 @@ DIST_GAMMA=20.0      # distance scale gamma (Eq.3); maps range [-132,132] to ~[-
 ROT_WEIGHT=1.0       # rotation loss weight lambda (Eq.5)
 SAVE_DIR='./checkpoints'  # where model weights are saved
 
-# Optimization (2 epochs is enough given the huge dataset)
-EPOCHS=2
+# Optimization (ViT-L is ~2x slower/epoch than base; 3 epochs bounds wall-clock)
+EPOCHS=3
 
 # Live quick test during training
 QUICK_EVAL_FREQ=100          # run a quick test every N iters (<=0 disables)
@@ -36,6 +46,11 @@ python train.py \
     --seed $SEED \
     --batch_size $BATCH_SIZE \
     --epochs $EPOCHS \
+    --lr $LR \
+    --lr_regressor $LR_REGRESSOR \
+    --wd $WD \
+    --head_hidden $HEAD_HIDDEN \
+    --dropout $DROPOUT \
     --model_path $MODEL_PATH \
     --conf_thresh $CONF_THRESH \
     --gauss_sigma $GAUSS_SIGMA \

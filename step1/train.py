@@ -144,11 +144,13 @@ parser.add_argument('--batch_size', default=256, type=int)
 parser.add_argument('--num_workers', default=2021, type=int)
 parser.add_argument('--seed', default=32, type=int)
 parser.add_argument('--print_freq', default=10, type=int)
-parser.add_argument('--lr', '--learning-rate', default=5e-5, type=float, help='peak lr for the pretrained ViT backbone')
-parser.add_argument('--lr_regressor', default=5e-3, type=float, help='peak lr for the new patch-embed channels and regression head')
+parser.add_argument('--lr', '--learning-rate', default=1e-4, type=float, help='peak AdamW lr for the pretrained backbone')
+parser.add_argument('--lr_regressor', default=1e-3, type=float, help='peak AdamW lr for the new patch-embed channels and regression head')
 parser.add_argument('--momentum', default=0.9, type=float)
-parser.add_argument('--wd', default=1e-4, type=float, dest='weight_decay')
-parser.add_argument('--epochs', default=2, type=int)
+parser.add_argument('--wd', default=0.05, type=float, dest='weight_decay')
+parser.add_argument('--epochs', default=4, type=int)
+parser.add_argument('--head_hidden', default=512, type=int, help='hidden width of the MLP regression head')
+parser.add_argument('--dropout', default=0.1, type=float, help='dropout in the MLP regression head')
 parser.add_argument('--warmup_ratio', default=0.03, type=float, help='fraction of total steps used for linear warmup')
 parser.add_argument('--amp', action='store_true', default=True, help='use mixed-precision training')
 parser.add_argument('--model_path', default='../models/dino_resnet', type=str, help='path to dino_resnet pretrained model')
@@ -173,7 +175,17 @@ class TourFrameDataset(Dataset):
     def __init__(self, image_dir, json_dir, match_dir, model_path='/root/dreamNav/models/dino_resnet', has_gt=True, force_image_ext=None,
                  conf_thresh=0.2, gauss_sigma=3.0, disp_scale=1.0):
         super().__init__()
-        self.image_processor = AutoImageProcessor.from_pretrained(model_path)
+        from torchvision import transforms
+        from transformers import AutoImageProcessor
+        # Reuse the pretrained processor's normalization statistics but force a
+        # plain 224x224 resize (no center crop) so the RGB channels stay aligned
+        # with the 224x224 SuperGlue displacement field for any backbone.
+        _proc = AutoImageProcessor.from_pretrained(model_path)
+        self.transform = transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=list(_proc.image_mean), std=list(_proc.image_std)),
+        ])
         self.image_dir = image_dir
         self.match_dir = match_dir
         self.has_gt = has_gt
@@ -292,10 +304,10 @@ class TourFrameDataset(Dataset):
         disp_field = np.stack([Dx, Dy], axis=0)  # (2,224,224)
         disp_tensor = torch.from_numpy(disp_field)
 
-        # Source image normalized to [-1,1] (ViT processor uses mean=std=0.5)
+        # Source image resized to 224x224 and normalized with the backbone stats.
         with Image.open(a_path) as im:
             im = im.convert("RGB")
-            img_t = self.image_processor(images=im, return_tensors="pt").pixel_values.squeeze(0)
+            img_t = self.transform(im)
 
         # Dual-cue representation X in R^{5 x H x W}
         final_input = torch.cat((img_t, disp_tensor), dim=0)  # (3+2,224,224)
@@ -316,38 +328,76 @@ class TourFrameDataset(Dataset):
 import torch
 import torch.nn as nn
 import torchvision.models as models
-from transformers import AutoImageProcessor, ViTModel
+from transformers import AutoImageProcessor, AutoModel
 from PIL import Image
 import requests
 
 class OurModel(nn.Module):
-    """Vision Transformer over the 5-channel dual-cue input X, with a linear
-    action-regression head predicting (cos, sin, d_hat)."""
-    def __init__(self, model_path='google/vit-base-patch16-224-in21k', pretrained=True):
+    """Backbone-agnostic ViT / DINOv2 encoder over the 5-channel dual-cue input
+    X, with an MLP action-regression head predicting (cos, sin, d_hat)."""
+    def __init__(self, model_path='facebook/dinov2-base', pretrained=True,
+                 head_hidden=512, dropout=0.1, grad_checkpointing=True):
         super(OurModel, self).__init__()
 
-        self.vit = ViTModel.from_pretrained(model_path, add_pooling_layer=False)
+        # AutoModel supports both ViTModel and Dinov2Model. Both expose the same
+        # embeddings.patch_embeddings.projection Conv2d and a CLS token at index 0.
+        self.backbone = AutoModel.from_pretrained(model_path)
+
+        # DINOv2 (patch14 -> 257 tokens @224) has heavier attention activations
+        # than ViT (patch16 -> 197 tokens). Gradient checkpointing keeps the
+        # batch size high while fitting a single 32GB GPU.
+        if grad_checkpointing:
+            self.backbone.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={'use_reentrant': False})
 
         # Adapt the patch embedding to accept the 5-channel dual-cue input.
-        old_proj = self.vit.embeddings.patch_embeddings.projection
+        # The patch-embed Conv2d lives in different places across backbones:
+        #   ViT / DINOv2 -> embeddings.patch_embeddings.projection
+        #   DINOv3       -> embeddings.patch_embeddings (the Conv2d itself)
+        # Locate the first Conv2d under embeddings and replace it in place.
+        embeddings = self.backbone.embeddings
+        parent, attr_name, old_proj = None, None, None
+        for name, mod in embeddings.named_modules():
+            if isinstance(mod, nn.Conv2d):
+                obj = embeddings
+                parts = name.split('.')
+                for p in parts[:-1]:
+                    obj = getattr(obj, p)
+                parent, attr_name, old_proj = obj, parts[-1], mod
+                break
+        if old_proj is None:
+            raise RuntimeError('Could not locate patch-embedding Conv2d in backbone')
+
         new_proj = nn.Conv2d(5, old_proj.out_channels,
                              kernel_size=old_proj.kernel_size,
-                             stride=old_proj.stride)
+                             stride=old_proj.stride,
+                             padding=old_proj.padding,
+                             bias=old_proj.bias is not None)
         with torch.no_grad():
             new_proj.weight[:, :3].copy_(old_proj.weight)
             new_proj.weight[:, 3:].zero_()
             if old_proj.bias is not None:
                 new_proj.bias.copy_(old_proj.bias)
-        self.vit.embeddings.patch_embeddings.projection = new_proj
-        self.vit.embeddings.patch_embeddings.num_channels = 5
-        self.vit.config.num_channels = 5
+        setattr(parent, attr_name, new_proj)
+        self.patch_proj = new_proj  # exposed for optimizer param grouping
 
-        hidden = self.vit.config.hidden_size
-        # Linear action-regression head: outputs (cos, sin, d_hat)
-        self.head = nn.Linear(hidden, 3)
+        # Some backbones validate the channel count against these attributes.
+        for m in [embeddings, getattr(embeddings, 'patch_embeddings', None)]:
+            if m is not None and hasattr(m, 'num_channels'):
+                m.num_channels = 5
+        self.backbone.config.num_channels = 5
+
+        hidden = self.backbone.config.hidden_size
+        # MLP action-regression head: outputs (cos, sin, d_hat)
+        self.head = nn.Sequential(
+            nn.Linear(hidden, head_hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(head_hidden, 3),
+        )
 
     def forward(self, images_a):
-        hidden_states = self.vit(pixel_values=images_a).last_hidden_state
+        hidden_states = self.backbone(pixel_values=images_a).last_hidden_state
         cls_token = hidden_states[:, 0]
         output = self.head(cls_token)
         return output 
@@ -360,7 +410,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     print('Loading model...', flush=True)
-    model = OurModel(model_path=args.model_path)
+    model = OurModel(model_path=args.model_path, head_hidden=args.head_hidden, dropout=args.dropout)
     model.to(device)
     model = torch.nn.DataParallel(model)
     print(f'Model loaded, using {torch.cuda.device_count()} GPUs', flush=True)
@@ -418,16 +468,17 @@ def main():
         'q_iter': [], 'q_loss': [], 'q_angle_mae': [], 'q_range_mae': [], 'q_sr': [],
     }
 
-    # The modified patch-embedding (new 5-channel projection) and the head are
-    # trained fast; the pretrained transformer body adapts slowly.
-    proj_params = list(model.module.vit.embeddings.patch_embeddings.projection.parameters())
+    # The modified patch-embedding (new 5-channel projection) and the MLP head
+    # are freshly initialized and trained at a higher LR; the pretrained
+    # transformer body is fine-tuned at a lower LR with AdamW.
+    proj_params = list(model.module.patch_proj.parameters())
     proj_ids = {id(p) for p in proj_params}
-    backbone_params = [p for p in model.module.vit.parameters() if id(p) not in proj_ids]
-    optimizer = torch.optim.SGD([
+    backbone_params = [p for p in model.module.backbone.parameters() if id(p) not in proj_ids]
+    optimizer = torch.optim.AdamW([
         {'params': backbone_params, 'lr': args.lr},
         {'params': proj_params, 'lr': args.lr_regressor},
         {'params': model.module.head.parameters(), 'lr': args.lr_regressor}
-    ], momentum=args.momentum, weight_decay=args.weight_decay)
+    ], betas=(0.9, 0.999), weight_decay=args.weight_decay)
 
     total_steps = len(train_dataloader) * args.epochs
     warmup_steps = max(1, int(total_steps * args.warmup_ratio))
